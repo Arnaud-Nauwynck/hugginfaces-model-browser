@@ -11,6 +11,8 @@
 # ralph-blocked, and beads that already have an assignee are never claimed, and each
 # bead is tried at most once per run.
 # When the bead is closed, or every model has been tried, the loop moves on.
+# When an attempt ends, every process it left behind (dev servers, daemons) is stopped
+# before the next attempt or bead starts.
 # If the script itself gets SIGINT, SIGTERM or SIGHUP, it stops the running
 # claude, every process started by the claudes of this run (daemons included), and
 # unclaims the current bead with reason "process stopped".
@@ -39,7 +41,7 @@
 #   CLAUDE_ARGS replaces the default claude args (DEFAULT_CLAUDE_ARGS below),
 #               split on whitespace; set it to "" to run claude with no extra args
 #   KILL_GRACE_SECS  seconds between SIGTERM and SIGKILL when stopping the agent's
-#               processes on a signal (default: 5)
+#               processes, on a signal or after an attempt (default: 5)
 #   HEARTBEAT_SECS  seconds between `bd heartbeat` calls on the claimed bead while
 #               claude runs; must stay well below the 5-minute claim lease (default: 60)
 #   FAST_FAIL_SECS  a claude attempt that exits non-zero in fewer seconds than this
@@ -218,7 +220,8 @@ find_agent_pids() {
 }
 
 # Send SIGTERM to the agent's processes, wait up to KILL_GRACE_SECS for them to exit,
-# then SIGKILL whatever is still alive. Ends by reaping claude.
+# then SIGKILL whatever is still alive. Ends by reaping claude. The known sessions are
+# forgotten once they are empty, because their ids can then be reused by other programs.
 stop_agent() {
   local tick
   find_agent_pids
@@ -235,7 +238,11 @@ stop_agent() {
     kill -KILL $AGENT_PIDS 2>/dev/null
     sleep 0.1
   done
-  if [[ -n "$AGENT_PIDS" ]]; then echo "ralph: agent processes still running:$AGENT_PIDS" >&2; fi
+  if [[ -n "$AGENT_PIDS" ]]; then
+    echo "ralph: agent processes still running:$AGENT_PIDS" >&2
+  else
+    AGENT_SIDS=""
+  fi
   if [[ -n "$CLAUDE_PID" ]]; then wait "$CLAUDE_PID" 2>/dev/null; fi
 }
 
@@ -306,7 +313,8 @@ trap 'on_signal HUP' HUP
 
 # Run one claude attempt on $id with $model. Attempt 1 gets the normal prompt;
 # later attempts are told that an earlier attempt failed. claude runs in the
-# background and is waited on, so a signal reaches the trap while it runs.
+# background and is waited on, so a signal reaches the trap while it runs. Processes
+# the attempt left behind are stopped before returning claude's exit code.
 run_claude() {
   local id=$1 model=$2 attempt=$3 retry_note=""
   if (( attempt > 1 )); then
@@ -321,9 +329,14 @@ run_claude() {
   start_heartbeat "$id"
   env "$AGENT_MARK" setsid --wait claude -p "$prompt" --model "$model" "${CLAUDE_ARGS_LIST[@]}" --output-format text > "$log" 2>&1 &
   CLAUDE_PID=$!
+  # setsid does not fork here, so claude's pid is also its session id. Recorded now:
+  # it finds leftovers without AGENT_MARK once claude is gone.
+  AGENT_SIDS+=" $CLAUDE_PID"
   wait "$CLAUDE_PID" || rc=$?
   CLAUDE_PID=""
+  # Before stop_agent: on_signal must not take a later $! for claude's pid.
   stop_heartbeat
+  stop_agent
   return "$rc"
 }
 
