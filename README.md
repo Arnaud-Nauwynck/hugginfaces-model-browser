@@ -33,7 +33,7 @@ Options:
   bd ready
   ```
 
-  `bootstrap` also sets the local Dolt remote `origin` to HTTPS, so later `bd dolt pull` / `bd dolt push` use HTTPS too. Until someone has pushed beads data to the remote, `bootstrap` creates an empty database, `bd ready` shows no issues, and `bd dolt pull` reports `no branches found in remote 'origin'`. This is expected.
+  `bootstrap` also sets the local Dolt remote `origin` to HTTPS, so later `bd dolt pull` / `bd dolt push` use HTTPS too. Until someone has pushed beads data to the remote, `bootstrap` creates an empty database, `bd ready` shows no issues, and `bd dolt pull` reports `no branches found in remote 'origin'`. This is expected, but such a database has its own history: once someone else has pushed, it can neither pull nor push. See "Recovering from `no common ancestor`" below.
 
 - Or skip the Dolt sync remote and keep issues local only:
 
@@ -47,4 +47,23 @@ Options:
   `bd config unset sync.remote` and `bd config set dolt.local-only true` both write to the tracked `.beads/config.yaml`, so they are not purely local changes.
 
 Do not commit a change to `.beads/config.yaml`, such as the `sync.remote` change (HTTPS or unset) or the one made by `bd config set dolt.local-only true`, unless the whole team agrees: it disables or redirects Dolt sync for everyone who pulls. If you made such a change by mistake, revert it in `.beads/config.yaml` before committing.
+
+### Recovering from `no common ancestor`
+
+`bd dolt pull` and `bd dolt push` fail with `no common ancestor` when your database was created before the first beads push to the remote. Replace it with a clone of the remote, and import your local issues into that clone. Run this from the repository root:
+
+```bash
+bd export --all -o ../beads-local.jsonl        # issues, labels, dependencies, comments, memories
+mv .beads/embeddeddolt ../beads-old-db         # keep the old database until the result is checked
+bd bootstrap --non-interactive                 # must print "clone from remote"
+bd memories                                    # compare with the memories in beads-local.jsonl, see below
+bd import ../beads-local.jsonl
+bd list --status=all                           # your issues and those of the remote
+bd dolt pull && bd dolt push
+```
+
+- Without an SSH key, `sync.remote` must still point at HTTPS when you run `bd bootstrap` (first option above).
+- The import replaces a memory of the remote that has the same key as one of yours. To keep the remote's version, delete that `"_type":"memory"` line from `beads-local.jsonl` before the import.
+- Delete `../beads-local.jsonl` and `../beads-old-db` once everything is there.
+- Do not follow the recovery options that `bd` prints with the error. `bd dolt push --force` overwrites the issues of everyone else, `bd bootstrap` alone does nothing while the old database exists, and `.beads/dolt` is not the database directory used here.
 
