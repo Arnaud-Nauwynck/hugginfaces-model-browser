@@ -241,20 +241,24 @@ stop_agent() {
 
 # Start a background loop that refreshes the lease of bead $1 every HEARTBEAT_SECS.
 # Without it the 5-minute claim lease expires during a longer attempt and
-# `bd reclaim` could hand the bead to a second worker. The loop ends by itself when
-# this script is gone (checked after each sleep), so a SIGKILL of the script stops
-# the renewals within one interval. A heartbeat on a closed or reclaimed bead just
-# fails, which is harmless. It runs outside the agent's session, so stop_agent does
-# not kill it.
+# `bd reclaim` could hand the bead to a second worker. The loop polls its parent pid
+# and ends within 2 seconds when this script is gone (even by SIGKILL), so a dead
+# worker's lease expires. A heartbeat on a closed or reclaimed bead just fails, which
+# is harmless. It runs outside the agent's session, so stop_agent does not kill it.
 start_heartbeat() {
   local id=$1 owner=$$
   (
-    while kill -0 "$owner" 2>/dev/null; do
-      sleep "$HEARTBEAT_SECS"
-      kill -0 "$owner" 2>/dev/null || break
-      bd heartbeat "$id" >/dev/null 2>&1 || true
+    next=$((SECONDS + HEARTBEAT_SECS))
+    while sleep 2; do
+      # /proc/<pid>/stat: pid (comm) state ppid ...
+      read -r _ _ _ parent _ <"/proc/$BASHPID/stat"
+      [[ "$parent" == "$owner" ]] || break
+      if (( SECONDS >= next )); then
+        bd heartbeat "$id" || true
+        next=$((SECONDS + HEARTBEAT_SECS))
+      fi
     done
-  ) &
+  ) >/dev/null 2>&1 &
   HEARTBEAT_PID=$!
 }
 
