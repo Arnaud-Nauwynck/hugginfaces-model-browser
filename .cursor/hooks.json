@@ -2,17 +2,17 @@
   "hooks": {
     "postToolUse": [
       {
-        "command": "bd cursor-hook postToolUse"
+        "command": "command -v bd >/dev/null 2>&1 || exit 0; bd cursor-hook postToolUse"
       }
     ],
     "preCompact": [
       {
-        "command": "bd cursor-hook preCompact"
+        "command": "command -v bd >/dev/null 2>&1 || exit 0; bd cursor-hook preCompact"
       }
     ],
     "sessionStart": [
       {
-        "command": "bd cursor-hook sessionStart"
+        "command": "command -v bd >/dev/null 2>&1 || exit 0; bd cursor-hook sessionStart"
       }
     ]
   },
