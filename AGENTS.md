@@ -43,7 +43,7 @@ Shell commands like `cp`, `mv`, and `rm` may be aliased to include `-i` (interac
 
 ## Build/Test Precedence (overrides Beads quality gates)
 
-The no-build/no-test rules of `CLAUDE.md` take precedence over the Beads and `bd prime` session-close quality gates ("run quality gates: tests, linters, builds"). Never run mvn, ng, or tests in this project, even when closing a bead.
+The no-build/no-test rules of `CLAUDE.md` take precedence over the Beads and `bd prime` session-close quality gates ("run quality gates: tests, linters, builds"). Never run mvn, ng, or tests in this project, even when closing a bead. The only exception is an unattended ralph run (the prompt says so): there, compile at least the changed part before closing a bead, as described in `CLAUDE.md` under "Exception: unattended ralph runs".
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
 ## Beads Issue Tracker

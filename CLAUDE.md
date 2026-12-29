@@ -48,6 +48,17 @@ NEVER tell the user to recompile, generate (OpenApi), or test, the end-user is f
 
 The no-build/no-test rules of this file take precedence over the Beads and `bd prime` session-close quality gates ("run quality gates: tests, linters, builds"). Never run mvn, ng, or tests in this project, even when closing a bead.
 
+### Exception: unattended ralph runs
+
+This exception applies only when the prompt says that this is an unattended ralph run (started by `ralph-rs.sh`). Nobody recompiles alongside then, so the "do not launch mvn / ng / tests" rules above do not apply. Before closing a bead that changed code, compile at least the changed part:
+
+- Backend (`src/main/java`, `src/test/java`, `pom.xml`): `mvn -q test-compile`
+- Frontend (`src/main/webapp`): `npm --prefix src/main/webapp run build`, after `npm --prefix src/main/webapp ci` if `node_modules` is missing
+
+Also run the existing tests that cover the change, if there are any. A bead that changed no code needs no build. Do not close a bead whose changed part does not compile. If the compile cannot run at all (for example, `mvn` is not installed), the bead is blocked: say so in a comment and do not close it.
+
+All other rules still apply: no commit, no change under `src/main/webapp/src/app/rest/**`, no inspection of maven or npm dependencies.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
 ## Beads Issue Tracker
 
