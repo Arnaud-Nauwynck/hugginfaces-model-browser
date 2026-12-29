@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ralph.sh: Ralph loop over beads. Each iteration claims one ready bead and
+# ralph-rs.sh: Ralph loop over beads. Each iteration claims one ready bead and
 # runs a fresh `claude -p` on it. If the bead is not closed afterwards (claude
 # crashed, or the agent left the bead in progress), the attempt counts as failed
 # and claude is relaunched on the same bead with the next model in MODELS.
@@ -44,9 +44,9 @@
 # included), and unclaims the current bead with reason "process stopped".
 #
 # Usage (from the repo root):
-#   bash ralph.sh
-#   ASSIGNEE=worker-1 MAX_ITER=10 bash ralph.sh
-#   MODELS="sonnet opus" bash ralph.sh
+#   bash ralph-rs.sh
+#   ASSIGNEE=worker-1 MAX_ITER=10 bash ralph-rs.sh
+#   MODELS="sonnet opus" bash ralph-rs.sh
 #
 # Stopping parallel workers: Ctrl-C does not stop workers started with `&` from a
 # launcher script. A non-interactive shell starts background jobs with SIGINT ignored,
@@ -56,10 +56,10 @@
 #   kill -KILL <pid>      last resort: claude is stopped within seconds, but the bead stays
 #                         claimed until its lease expires (then: bd reclaim)
 # or stop them cleanly after their current bead by touching the stop file (see STOP_FILE).
-# Record each pid when starting it, for example: ASSIGNEE=w1 bash ralph.sh & echo $! >> pids
+# Record each pid when starting it, for example: ASSIGNEE=w1 bash ralph-rs.sh & echo $! >> pids
 #
 # Env vars:
-#   ASSIGNEE   name recorded on claimed beads   (default: ralph-<pid>)
+#   ASSIGNEE   name recorded on claimed beads   (default: ralph-<hostname>-<pid>-<random>)
 #   MAX_ITER   maximum number of iterations      (default: 50)
 #   LOG_DIR    where per-bead claude logs go     (default: .ralph-logs)
 #   STOP_FILE  create this file to stop cleanly (default: .ralph-stop)
@@ -77,7 +77,11 @@
 #              size=L starts at the first entry containing haiku, sonnet or opus;
 #              without a size label, or without such an entry, at the first model
 #   CLAUDE_ARGS replaces the default claude args (DEFAULT_CLAUDE_ARGS below),
-#               split on whitespace; set it to "" to run claude with no extra args
+#               split on whitespace; set it to "" to run claude with no extra args.
+#               When it is set, the run has no scratch directory (see TMPDIR)
+#   TMPDIR     where the scratch directory of the run is created (default: /tmp). The
+#               agents build fixture repositories and temporary files there; it is
+#               deleted when the run ends. Must be outside any git or beads project
 #   KILL_GRACE_SECS  seconds between SIGTERM and SIGKILL when stopping the agent's
 #               processes, on a signal or after an attempt (default: 5)
 #   HEARTBEAT_SECS  seconds between `bd heartbeat` calls on the claimed bead while
@@ -112,7 +116,11 @@
 
 set -uo pipefail
 
-ASSIGNEE="${ASSIGNEE:-ralph-$$}"
+# The default is unique per process, even when pids repeat across containers or machines
+# that share a tracker: ralph-<hostname>-<pid>-<random>.
+if [[ -z "${ASSIGNEE:-}" ]]; then
+  ASSIGNEE="ralph-$(hostname 2>/dev/null || echo host)-$$-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+fi
 LOG_DIR="${LOG_DIR:-.ralph-logs}"
 STOP_FILE="${STOP_FILE:-.ralph-stop}"
 MODELS="${MODELS:-haiku sonnet opus}"
@@ -172,11 +180,48 @@ export BEADS_ACTOR="$ASSIGNEE"
 # command follows the assignment.
 if [[ -n "${RALPH_JAVA_HOME:-}" ]]; then JAVA_HOME=$RALPH_JAVA_HOME; fi
 if [[ -n "${JAVA_HOME:-}" ]]; then export JAVA_HOME; fi
-# Repository the agents work in. Plain `git -C <this repo>` is denied below, so
-# fixture repositories are the only targets for `git -C`.
+# Repository the agents work in. `git -C <this repo>` is denied below, also when the
+# user's own settings allow `git -C`.
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || true)
 REPO_DENY_RULES=('Bash(git -C .:*)')
 if [[ -n "$REPO_ROOT" ]]; then REPO_DENY_RULES+=("Bash(git -C $REPO_ROOT:*)"); fi
+
+# Scratch directory of this run, where the agents build fixture repositories and
+# temporary files. Empty when CLAUDE_ARGS replaces the default arguments.
+SCRATCH_DIR=""
+
+# Delete the scratch directory. Runs on every exit of the script; after a SIGKILL the
+# watchdog of start_heartbeat does it.
+remove_scratch_dir() {
+  if [[ -n "$SCRATCH_DIR" ]]; then rm -rf -- "$SCRATCH_DIR"; fi
+}
+
+# Create SCRATCH_DIR under TMPDIR. Exits 1 when it would be inside a git repository or a
+# beads project: git and bd search the parent directories, so a fixture there could write
+# to that repository or tracker. The path goes into permission rules, which are split on
+# spaces and commas and expand '*', so only plain characters are accepted.
+create_scratch_dir() {
+  local dir
+  SCRATCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ralph-scratch.XXXXXX") ||
+    { echo "ralph: cannot create a scratch directory in ${TMPDIR:-/tmp}" >&2; exit 1; }
+  trap remove_scratch_dir EXIT
+  # The rules match on the text of the path, so use the one without symlinks.
+  SCRATCH_DIR=$(cd "$SCRATCH_DIR" && pwd -P) || exit 1
+  if [[ ! "$SCRATCH_DIR" =~ ^[A-Za-z0-9/._-]+$ ]]; then
+    echo "ralph: unsupported character in the scratch directory $SCRATCH_DIR; set TMPDIR to a plain path" >&2
+    exit 1
+  fi
+  dir=$SCRATCH_DIR
+  while [[ -n "$dir" ]]; do
+    dir=${dir%/*}
+    if [[ -e "$dir/.git" || -e "$dir/.beads" ]]; then
+      echo "ralph: the scratch directory $SCRATCH_DIR is inside the repository or beads project ${dir:-/}; set TMPDIR to a directory outside it" >&2
+      exit 1
+    fi
+  done
+}
+if [[ -z "${CLAUDE_ARGS+x}" ]]; then create_scratch_dir; fi
+
 # Default permissions for the headless agents: edit files without prompting,
 # run the `bd` subcommands the prompt uses (show, comments, create, update, close;
 # not unclaim, which the prompt forbids, and not delete or dolt push, which are denied
@@ -188,22 +233,28 @@ if [[ -n "$REPO_ROOT" ]]; then REPO_DENY_RULES+=("Bash(git -C $REPO_ROOT:*)"); f
 # bd: only the subcommands above are allowed, with no global option in front. A command
 # such as `bd -C <dir> delete` or `bd --db <x> dolt push` matches no allow rule, so it is
 # refused in headless mode; `bd delete` and `bd dolt push` are also denied outright.
+# `bd init` is not allowed either, so fixtures have no tracker of their own; a bd command
+# run in the scratch directory finds no project and fails.
 # git: only status, diff, log and show run in this repo. `git -C <dir> ...` is allowed
-# so that fixture repositories can be built and committed, and the rules above deny
-# every `git -C` aimed at this repo. Plain `git commit|push|reset|clean|checkout|switch|
-# restore|stash` stay denied. Other git forms (`git -c`, `git --git-dir`, `git add`
-# in this repo) are not allowed at all.
+# only below SCRATCH_DIR, so that fixture repositories can be built and committed. Plain
+# `git commit|push|reset|clean|checkout|switch|restore|stash` stay denied. Other git
+# forms (`git -c`, `git --git-dir`, `git add` in this repo) are not allowed at all.
+# bash: only `bash -n` (syntax check). Running scripts, also those in SCRATCH_DIR, is not
+# allowed: a script could contain any of the commands denied here.
 # This is a guard against mistakes, not a sandbox. Known limits:
-#   - `git -C` can name this repo by a relative or symlinked path the deny rules miss.
+#   - a `git -C` path that starts in SCRATCH_DIR can still leave it (`..`, a symlink, or
+#     a second -C), and git aliases and hooks of a fixture repository run any command.
 #   - mvn, npm, java, npx and the agents' file edits can run arbitrary code (or edit
 #     .git/config and hooks); WebSearch and WebFetch let fetched text steer the agent.
 #   Real isolation needs a container or sandbox.
 DEFAULT_CLAUDE_ARGS=(
+  --add-dir "$SCRATCH_DIR"
   --permission-mode acceptEdits
   --allowedTools 'Bash(bd show:*)' 'Bash(bd comments:*)' 'Bash(bd create:*)'
                  'Bash(bd update:*)' 'Bash(bd close:*)'
                  'Bash(git status:*)' 'Bash(git diff:*)' 'Bash(git log:*)'
-                 'Bash(git show:*)' 'Bash(git -C:*)'
+                 'Bash(git show:*)' "Bash(git -C $SCRATCH_DIR/*)"
+                 'Bash(bash -n:*)'
                  'Bash(mvn:*)' 'Bash(./mvnw:*)' 'Bash(java:*)' 'Bash(npm:*)'
                  'Bash(npx playwright:*)' 'Bash(npx @playwright/test:*)'
                  'Bash(/usr/lib/postgresql/16/bin/initdb:*)' 'Bash(/usr/lib/postgresql/16/bin/pg_ctl:*)'
@@ -348,6 +399,9 @@ FAILED_LABEL="ralph-failed"
 RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
 # Log of the latest claude attempt, set by run_claude.
 ATTEMPT_LOG=""
+# Seconds claude ran in the latest attempt, set by run_claude. Excludes stopping the
+# leftovers of the attempt, which can take KILL_GRACE_SECS or longer.
+ATTEMPT_SECS=0
 
 # Bead and claude process currently in flight, read by the signal handler.
 CURRENT_ID=""
@@ -462,6 +516,7 @@ start_heartbeat() {
       read -r _ _ _ parent _ <"/proc/$BASHPID/stat"
       if [[ "$parent" != "$owner" ]]; then
         stop_agent
+        remove_scratch_dir
         break
       fi
       if (( SECONDS >= next )); then
@@ -615,11 +670,17 @@ trap 'on_signal PIPE' PIPE
 # background and is waited on, so a signal reaches the trap while it runs. Processes
 # the attempt left behind are stopped before returning claude's exit code.
 run_claude() {
-  local id=$1 model=$2 attempt=$3 retry_note=""
+  local id=$1 model=$2 attempt=$3 retry_note="" scratch_note="" scratch
+  if [[ -n "$SCRATCH_DIR" ]]; then
+    # One directory per bead, so fixtures of an earlier bead are not in the way.
+    scratch="$SCRATCH_DIR/$id"
+    mkdir -p "$scratch"
+    scratch_note=" Put temporary files and throwaway fixture repositories only in the scratch directory $scratch, never in this repository. Run git on a fixture as 'git -C $scratch/<dir> ...', with the full path and no quotes: 'git -C' is refused anywhere else, and plain git commit, push, reset, clean, checkout, switch, restore and stash are denied. The scratch directory is deleted when the run ends. Check the syntax of a shell script with 'bash -n <file>'; running scripts with bash is not allowed. Never run bd to test something: the only tracker available is the real one of this project, and 'bd init' is not allowed. If a check needs its own bd tracker or a script run, say in your comment that it was not done."
+  fi
   if (( attempt > 1 )); then
     retry_note=" A previous attempt at this bead failed and you are the stronger model taking over: run 'bd show $id --include-comments' first to see what was tried, and do not repeat a failed approach blindly."
   fi
-  local prompt="Work on bead $id. You ($ASSIGNEE) have already claimed it: the assignee shown by bd show is you, so this is not another worker's claim. Run 'bd show $id' for the details. Implement it and run the relevant tests. Do not commit, push or discard changes in this repository. If the bead needs throwaway fixture repositories, always run git on them as 'git -C <dir> ...' (plain git commit, push, reset, clean, checkout, switch, restore and stash are denied). When it is done: run: bd comments add $id '<summary of the work>' (do not list the modified files: the script records them); then run: bd close $id --reason '<one-line summary>'. If you are blocked by something outside your control (missing credentials, a human decision, an unavailable external dependency), run: bd comments add $id '<the blocker>'; then run: bd update $id --add-label $BLOCKED_LABEL; and stop. If you cannot finish it for any other reason (too hard, unclear, tests you cannot fix), run: bd comments add $id '<why it could not be finished>', and stop. Do not unclaim the bead yourself: leave the claim as it is, the script releases it after you stop.$retry_note"
+  local prompt="Work on bead $id. You ($ASSIGNEE) have already claimed it: the assignee shown by bd show is you, so this is not another worker's claim. Run 'bd show $id' for the details. Implement it and run the relevant tests. Do not commit, push or discard changes in this repository.$scratch_note When it is done: run: bd comments add $id '<summary of the work>' (do not list the modified files: the script records them); then run: bd close $id --reason '<one-line summary>'. If you are blocked by something outside your control (missing credentials, a human decision, an unavailable external dependency), run: bd comments add $id '<the blocker>'; then run: bd update $id --add-label $BLOCKED_LABEL; and stop. If you cannot finish it for any other reason (too hard, unclear, tests you cannot fix), run: bd comments add $id '<why it could not be finished>', and stop. Do not unclaim the bead yourself: leave the claim as it is, the script releases it after you stop.$retry_note"
   # The model name may contain characters that are not safe in a file name (e.g. a slash
   # in vendor/model): only the log name is sanitized, claude still gets the model as is.
   local safe_model="${model//[^A-Za-z0-9._-]/_}"
@@ -654,12 +715,15 @@ run_claude() {
     wait $!
   done
   if [[ -n "$stop_reason" ]]; then
+    # Measured before stopping claude, so the stop itself is not counted as run time.
+    ATTEMPT_SECS=$((SECONDS - started))
     echo "ralph: stopping claude on $id with $model ($stop_reason)." >&2
     # Stopping claude is ours to do, so only the time limit counts as a failed attempt.
     if [[ "$stop_reason" != "bead closed" ]]; then rc=124; fi
     stop_agent # also reaps claude
   else
     wait "$CLAUDE_PID" || rc=$?
+    ATTEMPT_SECS=$((SECONDS - started))
   fi
   CLAUDE_PID=""
   # Before stop_agent: on_signal must not take a later $! for claude's pid.
@@ -900,9 +964,8 @@ for ((i = 1; i <= MAX_ITER; i++)); do
     fi
     echo "   attempt $attempt/$((${#MODEL_LIST[@]} - first)): model=$model"
     rc=0
-    attempt_start=$SECONDS
     run_claude "$id" "$model" "$attempt" || rc=$?
-    attempt_secs=$((SECONDS - attempt_start))
+    attempt_secs=$ATTEMPT_SECS
     if (( rc != 0 )); then
       echo "ralph: claude exited non-zero on $id with $model (log: $ATTEMPT_LOG)" >&2
     fi

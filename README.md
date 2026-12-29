@@ -11,14 +11,14 @@ If you cloned over HTTPS and have no GitHub SSH key, `bd dolt pull` / `bd dolt p
 
 A fresh clone has no beads database yet, because `.beads/embeddeddolt/` is gitignored. `bd bootstrap` creates the database, but it clones from the configured sync remote, so the remote must be changed first (option 1: HTTPS remote; option 2: no sync remote and local-only mode). Option 1 works in a fresh clone without an SSH key. Option 2 needs the sync remote removed before bootstrap, because bootstrap fails with the SSH URL when no key is available.
 
-The agent session hooks (`.codex/hooks.json`, `.cursor/hooks.json`) only run `bd` when `.beads/embeddeddolt/` exists, so opening a fresh clone in an agent does not create an empty database. If you already have an empty database from an earlier session (`bd dolt remote list` shows no remote and `bd bootstrap` says "Nothing to do"), delete `.beads/embeddeddolt/` and run `bd bootstrap --non-interactive` again.
+The agent session hooks (`.claude/settings.json`, `.codex/hooks.json`, `.cursor/hooks.json`) only run `bd` when `.beads/embeddeddolt/` exists, so opening a fresh clone in an agent does not create an empty database. An unguarded `bd prime` hook in your user-level `~/.claude/settings.json` still creates one; see below for the command to use there. If you already have an empty database from an earlier session (`bd dolt remote list` shows no remote and `bd bootstrap` says "Nothing to do"), delete `.beads/embeddeddolt/` and run `bd bootstrap --non-interactive` again.
 
-The committed hook commands differ from the ones `bd setup` generates, because they are guarded so that they do nothing on a machine without `bd`. This has two consequences:
+The committed hook commands differ from the ones `bd setup` generates, because they are guarded so that they do nothing on a machine without `bd` or in a clone without a beads database. This has two consequences:
 
 - Claude Code runs a hook found in several settings files only once, and only when the command text is identical. If your user-level `~/.claude/settings.json` has a `bd prime --hook-json` SessionStart hook, replace its command with the one from `.claude/settings.json`, otherwise the beads context is loaded twice in this repository:
 
   ```json
-  "command": "command -v bd >/dev/null 2>&1 || exit 0; bd prime --hook-json"
+  "command": "command -v bd >/dev/null 2>&1 || exit 0; r=$(git rev-parse --show-toplevel 2>/dev/null) && [ -d \"$r/.beads/embeddeddolt\" ] || exit 0; bd prime --hook-json"
   ```
 
 - Do not run `bd setup` again in this repository. `bd setup codex --check` and `bd setup cursor --check` report the guarded hooks as missing, and running the setup adds a second, unguarded copy of each hook.
