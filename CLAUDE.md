@@ -44,6 +44,10 @@ After each edition of source code, the end-user will commit himself in git, so d
 Do not be verbose in explanation or recaps, the end-user will always review the code.
 NEVER tell the user to recompile, generate (OpenApi), or test, the end-user is following.
 
+## Build/Test Precedence (overrides Beads quality gates)
+
+The no-build/no-test rules of this file take precedence over the Beads and `bd prime` session-close quality gates ("run quality gates: tests, linters, builds"). Never run mvn, ng, or tests in this project, even when closing a bead.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
 ## Beads Issue Tracker
 

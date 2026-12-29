@@ -1,9 +1,11 @@
 # Agent Instructions
 
+**Read and follow `CLAUDE.md` before doing anything.** It holds the project rules (backend/frontend conventions, generated files under `src/main/webapp/src/app/rest/**`, build/test policy, and git policy).
+
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 
 > **Architecture in one line:** Issues live in a local Dolt database
-> (`.beads/dolt/`); cross-machine sync uses `bd dolt push/pull` (a
+> (`.beads/embeddeddolt/`); cross-machine sync uses `bd dolt push/pull` (a
 > git-compatible protocol), stored under `refs/dolt/data` on your git
 > remote — separate from `refs/heads/*` where your code lives.
 > `.beads/issues.jsonl` is a passive export, not the wire protocol.
@@ -25,27 +27,23 @@ bd dolt push          # Push beads data to remote
 
 ## Non-Interactive Shell Commands
 
-**ALWAYS use non-interactive flags** with file operations to avoid hanging on confirmation prompts.
+Shell commands like `cp`, `mv`, and `rm` may be aliased to include `-i` (interactive) mode on some systems, which can make an agent hang while waiting for y/n input.
 
-Shell commands like `cp`, `mv`, and `rm` may be aliased to include `-i` (interactive) mode on some systems, causing the agent to hang indefinitely waiting for y/n input.
-
-**Use these forms instead:**
-```bash
-# Force overwrite without prompting
-cp -f source dest           # NOT: cp source dest
-mv -f source dest           # NOT: mv source dest
-rm -f file                  # NOT: rm file
-
-# For recursive operations
-rm -rf directory            # NOT: rm -r directory
-cp -rf source dest          # NOT: cp -r source dest
-```
+**Rules for file operations:**
+- Do NOT add `-f`, `-rf`, or `-r` by default. Let the prompt-free behavior be an explicit, reviewed choice, not a habit.
+- Only use a non-interactive form on a target you created or have just checked (e.g. `ls` / `git status` first), and only when the command is expected to complete without a prompt.
+- Never run recursive deletion (`rm -r`, `rm -rf`) or overwrite an existing file you did not create in this session without first getting confirmation from the user.
+- If a command hangs on a prompt, stop and report it rather than forcing it through.
 
 **Other commands that may prompt:**
 - `scp` - use `-o BatchMode=yes` for non-interactive
 - `ssh` - use `-o BatchMode=yes` to fail instead of prompting
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
+
+## Build/Test Precedence (overrides Beads quality gates)
+
+The no-build/no-test rules of `CLAUDE.md` take precedence over the Beads and `bd prime` session-close quality gates ("run quality gates: tests, linters, builds"). Never run mvn, ng, or tests in this project, even when closing a bead.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
 ## Beads Issue Tracker

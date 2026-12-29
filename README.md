@@ -4,3 +4,37 @@ this project will scrap huggin face model description, and use springboot on the
 
 this project will use Angular and ag-grid on frontend
 
+## Beads issue sync without an SSH key
+
+`.beads/config.yaml` sets the Dolt sync remote to `git+ssh://git@github.com/Arnaud-Nauwynck/hugginfaces-model-browser.git`.
+If you cloned over HTTPS and have no GitHub SSH key, `bd dolt pull` / `bd dolt push` will fail to authenticate.
+
+A fresh clone has no beads database yet, because `.beads/embeddeddolt/` is gitignored. `bd bootstrap` creates the database, but it clones from the configured sync remote, so the remote must be changed first (option 1: HTTPS remote; option 2: no sync remote and local-only mode). Option 1 works in a fresh clone without an SSH key. Option 2 needs the sync remote removed before bootstrap, because bootstrap fails with the SSH URL when no key is available.
+
+The agent session hooks (`.codex/hooks.json`, `.cursor/hooks.json`) only run `bd` when `.beads/embeddeddolt/` exists, so opening a fresh clone in an agent does not create an empty database. If you already have an empty database from an earlier session (`bd dolt remote list` shows no remote and `bd bootstrap` says "Nothing to do"), delete `.beads/embeddeddolt/` and run `bd bootstrap --non-interactive` again.
+
+Options:
+
+- Sync over HTTPS. Bootstrap clones from `sync.remote`, so first point `sync.remote` at HTTPS. This changes the tracked `sync.remote` line in `.beads/config.yaml`, so restore it to the SSH URL shown above before any commit (do not commit the HTTPS change):
+
+  ```bash
+  bd config set sync.remote git+https://github.com/Arnaud-Nauwynck/hugginfaces-model-browser.git
+  bd bootstrap --non-interactive
+  bd ready
+  ```
+
+  `bootstrap` also sets the local Dolt remote `origin` to HTTPS, so later `bd dolt pull` / `bd dolt push` use HTTPS too. Until someone has pushed beads data to the remote, `bootstrap` creates an empty database, `bd ready` shows no issues, and `bd dolt pull` reports `no branches found in remote 'origin'`. This is expected.
+
+- Or skip the Dolt sync remote and keep issues local only:
+
+  ```bash
+  bd config unset sync.remote
+  bd config set dolt.local-only true
+  bd bootstrap --non-interactive
+  bd ready
+  ```
+
+  `bd config unset sync.remote` and `bd config set dolt.local-only true` both write to the tracked `.beads/config.yaml`, so they are not purely local changes.
+
+Do not commit a change to `.beads/config.yaml`, such as the `sync.remote` change (HTTPS or unset) or the one made by `bd config set dolt.local-only true`, unless the whole team agrees: it disables or redirects Dolt sync for everyone who pulls. If you made such a change by mistake, revert it in `.beads/config.yaml` before committing.
+
