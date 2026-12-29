@@ -13,6 +13,16 @@ A fresh clone has no beads database yet, because `.beads/embeddeddolt/` is gitig
 
 The agent session hooks (`.codex/hooks.json`, `.cursor/hooks.json`) only run `bd` when `.beads/embeddeddolt/` exists, so opening a fresh clone in an agent does not create an empty database. If you already have an empty database from an earlier session (`bd dolt remote list` shows no remote and `bd bootstrap` says "Nothing to do"), delete `.beads/embeddeddolt/` and run `bd bootstrap --non-interactive` again.
 
+The committed hook commands differ from the ones `bd setup` generates, because they are guarded so that they do nothing on a machine without `bd`. This has two consequences:
+
+- Claude Code runs a hook found in several settings files only once, and only when the command text is identical. If your user-level `~/.claude/settings.json` has a `bd prime --hook-json` SessionStart hook, replace its command with the one from `.claude/settings.json`, otherwise the beads context is loaded twice in this repository:
+
+  ```json
+  "command": "command -v bd >/dev/null 2>&1 || exit 0; bd prime --hook-json"
+  ```
+
+- Do not run `bd setup` again in this repository. `bd setup codex --check` and `bd setup cursor --check` report the guarded hooks as missing, and running the setup adds a second, unguarded copy of each hook.
+
 Options:
 
 - Sync over HTTPS. Bootstrap clones from `sync.remote`, so first point `sync.remote` at HTTPS. This changes the tracked `sync.remote` line in `.beads/config.yaml`, so restore it to the SSH URL shown above before any commit (do not commit the HTTPS change):

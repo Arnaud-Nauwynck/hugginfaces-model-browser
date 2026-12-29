@@ -5,7 +5,9 @@
 # and claude is relaunched on the same bead with the next model in MODELS.
 # The first model depends on the bead's size label: size=S starts with haiku, size=M with
 # sonnet, size=L with opus; stronger models in MODELS are then tried on failure.
-# If the agent gives up without closing the bead, the next model is tried on the bead.
+# If the agent gives up without closing the bead, the next model is tried on the bead,
+# unless the bead can no longer be worked on: an open blocker (on it or on a parent), or
+# the status blocked or deferred. It is then released without trying more models.
 # If the agent hits an external blocker (missing credentials, a human decision,
 # an unavailable dependency), it adds the label ralph-blocked and stops; the loop
 # then does not escalate, and the bead is skipped by later runs until a human
@@ -13,7 +15,17 @@
 # ralph-blocked, and beads that already have an assignee are never claimed, and each
 # bead is tried at most once per run. The epic label is ignored on a child bead (one
 # with a parent), and a ralph-blocked label that the child inherits from a blocked
-# parent does not block it.
+# parent does not block it. A parent with unclosed children is not claimed either, since
+# bd refuses to close it; it becomes available once its last child is closed.
+# A bead on which every model (from its first one) failed gets the label ralph-failed
+# and is skipped by later runs until a human clears the mark:
+#   bd update <id> --remove-label ralph-failed
+# (inherited by a child from its parent like ralph-blocked, it does not count). When the
+# last model exited non-zero quickly, the cause may be the environment: the bead is only
+# marked once a later attempt of the run exits cleanly, and stays unmarked if the run
+# ends or stops first. A time limit stop is not a quick failure.
+# Each attempt logs to LOG_DIR/<id>.<run id>.<attempt>.<model>.log, so the logs of
+# earlier runs are kept.
 # The agent is told not to unclaim its bead: the script keeps the claim across the
 # attempts and releases it only after the last claude has exited, so two workers
 # never run agents on the same bead at once.
@@ -22,6 +34,9 @@
 # and the run stops (exit 1), so the next bead does not start on them. Changes to the
 # .beads/*.jsonl exports, LOG_DIR and STOP_FILE do not count. Workers sharing one working tree cannot
 # be told apart: edits made meanwhile by another worker are included.
+# After the attempts on a bead, the script adds a comment to it listing the files whose
+# content changed since before the first attempt (same exclusions and limit as above).
+# Files that were already modified and did not change again are not listed.
 # When an attempt ends, every process it left behind (dev servers, daemons) is stopped
 # before the next attempt or bead starts.
 # If the script itself gets SIGINT, SIGTERM, SIGHUP or SIGPIPE (its output reader is gone),
@@ -32,6 +47,16 @@
 #   bash ralph.sh
 #   ASSIGNEE=worker-1 MAX_ITER=10 bash ralph.sh
 #   MODELS="sonnet opus" bash ralph.sh
+#
+# Stopping parallel workers: Ctrl-C does not stop workers started with `&` from a
+# launcher script. A non-interactive shell starts background jobs with SIGINT ignored,
+# and bash cannot trap a signal that was ignored at startup, so the workers ignore Ctrl-C
+# and the launcher exits alone. Stop each worker by its pid instead (SIGTERM is handled):
+#   kill -TERM <pid>      the worker stops its claude, unclaims its bead, and exits
+#   kill -KILL <pid>      last resort: claude is stopped within seconds, but the bead stays
+#                         claimed until its lease expires (then: bd reclaim)
+# or stop them cleanly after their current bead by touching the stop file (see STOP_FILE).
+# Record each pid when starting it, for example: ASSIGNEE=w1 bash ralph.sh & echo $! >> pids
 #
 # Env vars:
 #   ASSIGNEE   name recorded on claimed beads   (default: ralph-<pid>)
@@ -56,7 +81,8 @@
 #   KILL_GRACE_SECS  seconds between SIGTERM and SIGKILL when stopping the agent's
 #               processes, on a signal or after an attempt (default: 5)
 #   HEARTBEAT_SECS  seconds between `bd heartbeat` calls on the claimed bead while
-#               claude runs; must stay well below the 5-minute claim lease (default: 60)
+#               claude runs; must stay well below the 5-minute claim lease,
+#               at most 240 (default: 60)
 #   BD_TIMEOUT_SECS  upper bound for the bd calls made during a shutdown, so a held
 #               database lock cannot hang the script (default: 60)
 #   BD_SHOW_TRIES  a failed `bd show` is retried this many times before the bead counts
@@ -72,32 +98,67 @@
 #   MAX_FAST_FAILS stop the whole run after this many failed claude attempts in a row,
 #               across models and beads, whatever their length: every non-zero exit
 #               (including a time limit stop) counts, and only a clean exit (status 0)
-#               resets the count. The current bead is released and the script exits 1
-#               (default: 3). Lets an expired login, usage limit, network outage or
-#               bad model name stop the run instead of burning through the backlog,
-#               even when claude retries for minutes before each failure.
+#               resets the count (default: 3). The failures must cover at least two
+#               beads: one bad bead only gets released, and the run goes on with the
+#               next one. The run also stops, even below this count, when every attempt
+#               on a second bead of the row failed (beads with a single model to try).
+#               On a stop, the current bead is released and the script exits 1; it also
+#               exits 1 when it runs out of beads or iterations with the count reached.
+#               Lets an expired login, usage limit, network outage or bad model name
+#               stop the run instead of burning through the backlog, even when claude
+#               retries for minutes before each failure.
 
 # set -x
 
 set -uo pipefail
 
 ASSIGNEE="${ASSIGNEE:-ralph-$$}"
-MAX_ITER="${MAX_ITER:-50}"
 LOG_DIR="${LOG_DIR:-.ralph-logs}"
 STOP_FILE="${STOP_FILE:-.ralph-stop}"
 MODELS="${MODELS:-haiku sonnet opus}"
-MAX_FAST_FAILS="${MAX_FAST_FAILS:-3}"
-KILL_GRACE_SECS="${KILL_GRACE_SECS:-5}"
-HEARTBEAT_SECS="${HEARTBEAT_SECS:-60}"
-BD_TIMEOUT_SECS="${BD_TIMEOUT_SECS:-60}"
+# Numeric settings: no ':-' here, so an explicitly empty value reaches the check below.
+MAX_ITER="${MAX_ITER-50}"
+MAX_FAST_FAILS="${MAX_FAST_FAILS-3}"
+KILL_GRACE_SECS="${KILL_GRACE_SECS-5}"
+HEARTBEAT_SECS="${HEARTBEAT_SECS-60}"
+BD_TIMEOUT_SECS="${BD_TIMEOUT_SECS-60}"
 # A bd show that fails is retried this many times, BD_RETRY_SECS apart, before the
 # bead counts as unreadable (the run then stops instead of escalating).
-BD_SHOW_TRIES="${BD_SHOW_TRIES:-5}"
-BD_RETRY_SECS="${BD_RETRY_SECS:-3}"
-MAX_ATTEMPT_SECS="${MAX_ATTEMPT_SECS:-3600}"
-CLOSE_GRACE_SECS="${CLOSE_GRACE_SECS:-5}"
-POLL_SECS="${POLL_SECS:-3}"
-read -r -a MODEL_LIST <<<"$MODELS"
+BD_SHOW_TRIES="${BD_SHOW_TRIES-5}"
+BD_RETRY_SECS="${BD_RETRY_SECS-3}"
+MAX_ATTEMPT_SECS="${MAX_ATTEMPT_SECS-3600}"
+CLOSE_GRACE_SECS="${CLOSE_GRACE_SECS-5}"
+POLL_SECS="${POLL_SECS-3}"
+
+# Exit 1 unless the setting named $1 holds a whole number (digits only, no sign, no
+# decimal point, no unit) of at least $2. The value is re-read in base 10, so "08" is
+# 8 and not an invalid octal. A bad value would otherwise disable a feature silently.
+require_whole_number() {
+  local name=$1 min=$2 value=${!1}
+  if [[ ! "$value" =~ ^[0-9]+$ ]] || (( 10#$value < min )); then
+    echo "ralph: $name must be a whole number >= $min, got '$value'" >&2
+    exit 1
+  fi
+  printf -v "$name" '%s' "$((10#$value))"
+}
+require_whole_number MAX_ITER 1
+require_whole_number MAX_FAST_FAILS 1
+require_whole_number KILL_GRACE_SECS 0
+require_whole_number HEARTBEAT_SECS 1
+require_whole_number BD_TIMEOUT_SECS 1
+require_whole_number BD_SHOW_TRIES 1
+require_whole_number BD_RETRY_SECS 0
+require_whole_number MAX_ATTEMPT_SECS 1
+require_whole_number CLOSE_GRACE_SECS 0
+require_whole_number POLL_SECS 1
+# The heartbeat must renew the 5-minute claim lease well before it expires.
+if (( HEARTBEAT_SECS > 240 )); then
+  echo "ralph: HEARTBEAT_SECS must be at most 240 (the claim lease lasts 5 minutes), got '$HEARTBEAT_SECS'" >&2
+  exit 1
+fi
+# -d '' reads the whole value, newlines included; read stops at a newline without it.
+# read returns 1 at the end of the input, which is harmless (no set -e here).
+read -r -d '' -a MODEL_LIST <<<"$MODELS"
 if (( ${#MODEL_LIST[@]} == 0 )); then
   echo "ralph: MODELS is empty" >&2
   exit 1
@@ -153,10 +214,11 @@ DEFAULT_CLAUDE_ARGS=(
                     'Bash(git restore:*)' 'Bash(git stash:*)'
                     "${REPO_DENY_RULES[@]}"
 )
-# A CLAUDE_ARGS env var replaces the defaults. It is split on whitespace, so it
-# only suits flags whose values contain no spaces; CLAUDE_ARGS="" means no extra args.
+# A CLAUDE_ARGS env var replaces the defaults. It is split on whitespace (newlines
+# included), so it only suits flags whose values contain no spaces; CLAUDE_ARGS="" means
+# no extra args.
 if [[ -n "${CLAUDE_ARGS+x}" ]]; then
-  read -r -a CLAUDE_ARGS_LIST <<<"$CLAUDE_ARGS"
+  read -r -d '' -a CLAUDE_ARGS_LIST <<<"$CLAUDE_ARGS"
 else
   CLAUDE_ARGS_LIST=("${DEFAULT_CLAUDE_ARGS[@]}")
 fi
@@ -226,6 +288,37 @@ bead_has_label() {
   json_has_label "$json" "$2"
 }
 
+# Succeed and print the reason when the bead JSON $1 (from bead_json) can no longer be
+# worked on: status blocked or deferred, or an unclosed blocker on the bead or on one of
+# its parents. The dependencies are read from `bd show`, so this works whatever status
+# the bead has, in_progress included. Returns 1 when it is not blocked, and 2 when a
+# parent cannot be read.
+blocked_reason() {
+  local json=$1 status reason parent seen=" "
+  status=$(jq -r '.data[0].status // ""' <<<"$json")
+  if [[ "$status" == "blocked" || "$status" == "deferred" ]]; then
+    echo "status $status"
+    return 0
+  fi
+  while true; do
+    reason=$(jq -r '.data[0]
+      | .id as $id
+      | [.dependencies[]?
+         | select(.dependency_type == "blocks" or .dependency_type == "conditional-blocks")
+         | select(.status != "closed")
+         | .id]
+      | if length > 0 then "\($id) is blocked by \(join(", "))" else empty end' <<<"$json")
+    if [[ -n "$reason" ]]; then
+      echo "$reason"
+      return 0
+    fi
+    parent=$(jq -r '[.data[0].dependencies[]? | select(.dependency_type == "parent-child") | .id][0] // empty' <<<"$json")
+    [[ -n "$parent" && "$seen" != *" $parent "* ]] || return 1
+    seen+="$parent "
+    json=$(bead_json "$parent") || return 2
+  done
+}
+
 # Print the index in MODEL_LIST of the first model to try on bead $1, from its size
 # label (size=S: haiku, size=M: sonnet, size=L: opus; case-insensitive). Prints 0 when
 # the bead has no known size or MODEL_LIST has no matching model. If a bead carries
@@ -248,6 +341,13 @@ start_model_index() {
 
 # Label an agent adds to a bead when it hits an external blocker. It stops escalation.
 BLOCKED_LABEL="ralph-blocked"
+# Label the script adds to a bead that every model failed on. A human removes it.
+FAILED_LABEL="ralph-failed"
+
+# Distinguishes the log names of this run from those of earlier and parallel runs.
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+# Log of the latest claude attempt, set by run_claude.
+ATTEMPT_LOG=""
 
 # Bead and claude process currently in flight, read by the signal handler.
 CURRENT_ID=""
@@ -271,20 +371,22 @@ AGENT_MARK="RALPH_AGENT_RUN=$$-$(date +%s%N)"
 # Sessions the agent's processes were seen in, space-separated. A process keeps its
 # session when its parent dies, so it is still found after claude itself is gone.
 AGENT_SIDS=""
+# This script's own session. Read once at startup, because the background loop of
+# start_heartbeat still needs it after this script is gone.
+OWN_SID=$(ps -o sid= -p $$ | tr -d ' ')
 
 # Set AGENT_PIDS to the live (non-zombie) processes of the agent: claude, every process
 # carrying AGENT_MARK, every process in a session of AGENT_SIDS, and all their
 # descendants. Adds the sessions found to AGENT_SIDS, never this script's own session.
 find_agent_pids() {
-  local own_sid marked pid sid
-  own_sid=$(ps -o sid= -p $$ | tr -d ' ')
+  local marked pid sid
   marked=$(grep -lzxF -- "$AGENT_MARK" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3 | tr '\n' ' ')
   AGENT_PIDS=""
   while read -r pid sid; do
     AGENT_PIDS+=" $pid"
-    if [[ "$sid" != "$own_sid" && " $AGENT_SIDS " != *" $sid "* ]]; then AGENT_SIDS+=" $sid"; fi
+    if [[ "$sid" != "$OWN_SID" && " $AGENT_SIDS " != *" $sid "* ]]; then AGENT_SIDS+=" $sid"; fi
   done < <(ps -e -o pid=,ppid=,sid=,stat= |
-    awk -v own="$own_sid" -v pids="$CLAUDE_PID $marked" -v sids="$AGENT_SIDS" '
+    awk -v own="$OWN_SID" -v pids="$CLAUDE_PID $marked" -v sids="$AGENT_SIDS" '
       BEGIN {
         n = split(pids, p, " "); for (i = 1; i <= n; i++) member[p[i]] = 1
         n = split(sids, s, " "); for (i = 1; i <= n; i++) session[s[i]] = 1
@@ -343,20 +445,28 @@ stop_agent() {
 
 # Start a background loop that refreshes the lease of bead $1 every HEARTBEAT_SECS.
 # Without it the 5-minute claim lease expires during a longer attempt and
-# `bd reclaim` could hand the bead to a second worker. The loop polls its parent pid
-# and ends within 2 seconds when this script is gone (even by SIGKILL), so a dead
-# worker's lease expires. A heartbeat on a closed or reclaimed bead just fails, which
-# is harmless. It runs outside the agent's session, so stop_agent does not kill it.
+# `bd reclaim` could hand the bead to a second worker. The loop is also a watchdog: it
+# polls its parent pid, and when this script is gone without cleaning up (SIGKILL) it
+# stops the agent and ends, so nothing edits files any more when the dead worker's lease
+# expires. It starts before claude, so it finds the agent by AGENT_MARK, not CLAUDE_PID.
+# A heartbeat on a closed or reclaimed bead just fails, which is harmless. The loop runs
+# outside the agent's session, so stop_agent does not kill it.
 start_heartbeat() {
   local id=$1 owner=$$
   (
+    # Closing the terminal must not end the watchdog before it has done its work.
+    trap '' HUP
     next=$((SECONDS + HEARTBEAT_SECS))
     while sleep 2; do
       # /proc/<pid>/stat: pid (comm) state ppid ...
       read -r _ _ _ parent _ <"/proc/$BASHPID/stat"
-      [[ "$parent" == "$owner" ]] || break
+      if [[ "$parent" != "$owner" ]]; then
+        stop_agent
+        break
+      fi
       if (( SECONDS >= next )); then
-        bd heartbeat "$id" || true
+        # Bounded, so a hanging bd cannot keep the loop from noticing a dead parent.
+        timeout "$BD_TIMEOUT_SECS" bd heartbeat "$id" || true
         next=$((SECONDS + HEARTBEAT_SECS))
       fi
     done
@@ -486,6 +596,11 @@ on_signal() {
   fi
   # Other beads the agent claimed during this attempt are released too.
   release_own_beads || true
+  # The interrupted bead keeps the list of the files changed for it.
+  if [[ -n "$CURRENT_ID" && -n "$tree_before" ]] && changes_since "$tree_before" &&
+     [[ -n "$CHANGED_FILES" ]]; then
+    record_changed_files "$CURRENT_ID" "$CHANGED_FILES"
+  fi
   case "$sig" in INT) exit 130 ;; TERM) exit 143 ;; HUP) exit 129 ;; PIPE) exit 141 ;; esac
 }
 trap 'on_signal INT' INT
@@ -504,14 +619,18 @@ run_claude() {
   if (( attempt > 1 )); then
     retry_note=" A previous attempt at this bead failed and you are the stronger model taking over: run 'bd show $id --include-comments' first to see what was tried, and do not repeat a failed approach blindly."
   fi
-  local prompt="Work on bead $id. You ($ASSIGNEE) have already claimed it: the assignee shown by bd show is you, so this is not another worker's claim. Run 'bd show $id' for the details. Implement it and run the relevant tests. Do not commit, push or discard changes in this repository. If the bead needs throwaway fixture repositories, always run git on them as 'git -C <dir> ...' (plain git commit, push, reset, clean, checkout, switch, restore and stash are denied). When it is done: run 'git status --short' to list the files you modified; run: bd comments add $id '<summary of the work, then the list of modified files>'; then run: bd close $id --reason '<one-line summary>'. If you are blocked by something outside your control (missing credentials, a human decision, an unavailable external dependency), run: bd comments add $id '<the blocker>'; then run: bd update $id --add-label $BLOCKED_LABEL; and stop. If you cannot finish it for any other reason (too hard, unclear, tests you cannot fix), run: bd comments add $id '<why it could not be finished>', and stop. Do not unclaim the bead yourself: leave the claim as it is, the script releases it after you stop.$retry_note"
-  local log="$LOG_DIR/$id.$model.log" rc=0 stop_reason="" started closed_at=""
+  local prompt="Work on bead $id. You ($ASSIGNEE) have already claimed it: the assignee shown by bd show is you, so this is not another worker's claim. Run 'bd show $id' for the details. Implement it and run the relevant tests. Do not commit, push or discard changes in this repository. If the bead needs throwaway fixture repositories, always run git on them as 'git -C <dir> ...' (plain git commit, push, reset, clean, checkout, switch, restore and stash are denied). When it is done: run: bd comments add $id '<summary of the work>' (do not list the modified files: the script records them); then run: bd close $id --reason '<one-line summary>'. If you are blocked by something outside your control (missing credentials, a human decision, an unavailable external dependency), run: bd comments add $id '<the blocker>'; then run: bd update $id --add-label $BLOCKED_LABEL; and stop. If you cannot finish it for any other reason (too hard, unclear, tests you cannot fix), run: bd comments add $id '<why it could not be finished>', and stop. Do not unclaim the bead yourself: leave the claim as it is, the script releases it after you stop.$retry_note"
+  # The model name may contain characters that are not safe in a file name (e.g. a slash
+  # in vendor/model): only the log name is sanitized, claude still gets the model as is.
+  local safe_model="${model//[^A-Za-z0-9._-]/_}"
+  local log="$LOG_DIR/$id.$RUN_ID.$attempt.$safe_model.log" rc=0 stop_reason="" started closed_at=""
+  ATTEMPT_LOG=$log
 
   # setsid puts claude in its own session, so the terminal's Ctrl-C reaches only
   # this script (its trap stops claude). --wait keeps $! alive until claude exits
   # and returns claude's exit code.
   start_heartbeat "$id"
-  env "$AGENT_MARK" setsid --wait claude -p "$prompt" --model "$model" "${CLAUDE_ARGS_LIST[@]}" --output-format text > "$log" 2>&1 &
+  env "$AGENT_MARK" setsid --wait claude -p "$prompt" --model "$model" "${CLAUDE_ARGS_LIST[@]}" --output-format text > "$log" 2>&1 < /dev/null &
   CLAUDE_PID=$!
   # setsid does not fork here, so claude's pid is also its session id. Recorded now:
   # it finds leftovers without AGENT_MARK once claude is gone.
@@ -603,10 +722,63 @@ save_unfinished_patch() {
   git -C "$REPO_ROOT" diff-tree -r --name-only "$before" "$after" -- "${DIFF_PATHS[@]}" | sed 's/^/   /' >&2
 }
 
+# Set TREE_AFTER to a snapshot of the working tree, and CHANGED_FILES to the status and
+# name of every file whose content differs from snapshot $1 (empty when none does).
+# Sets DIFF_PATHS. Fails when the tree cannot be snapshotted or compared.
+changes_since() {
+  TREE_AFTER=$(tree_snapshot) || return 1
+  set_diff_paths
+  CHANGED_FILES=$(git -C "$REPO_ROOT" -c core.quotePath=false diff-tree -r --no-renames --name-status "$1" "$TREE_AFTER" -- "${DIFF_PATHS[@]}")
+}
+
+# First line of the comment written by record_changed_files.
+CHANGED_FILES_TITLE="Files changed for this bead (recorded by ralph):"
+
+# Add the list of changed files $2 (from changes_since) to bead $1 as a comment.
+record_changed_files() {
+  local id=$1 files=${2:-none}
+  bd_isolated comments add "$id" "$CHANGED_FILES_TITLE"$'\n'"$files" </dev/null >/dev/null ||
+    echo "ralph: could not record the changed files on $id:"$'\n'"$files" >&2
+}
+
+# Label bead $1 as failed with every model, so later runs skip it.
+mark_failed_bead() {
+  local id=$1
+  if bd_isolated update "$id" --add-label "$FAILED_LABEL" </dev/null >&2; then
+    echo "ralph: every model failed on $id; labelled $FAILED_LABEL. To retry it: bd update $id --remove-label $FAILED_LABEL" >&2
+  else
+    echo "ralph: could not label $id as $FAILED_LABEL; add it by hand with: bd update $id --add-label $FAILED_LABEL" >&2
+  fi
+}
+
+# Beads that used up their models but whose last failure may come from the environment
+# (space-separated). A later clean claude exit shows that the environment works.
+PENDING_FAILED=""
+
+mark_pending_failed_beads() {
+  local id
+  for id in $PENDING_FAILED; do mark_failed_bead "$id"; done
+  PENDING_FAILED=""
+}
+
+# Print the unclosed beads labelled as failed, which the run skipped.
+report_failed_beads() {
+  local listing ids
+  listing=$(bd_isolated list --label "$FAILED_LABEL" --limit 0 --json </dev/null 2>/dev/null) || return 0
+  ids=$(jq -r '[.data[] | select((.status // "") != "closed") | .id] | join(" ")' <<<"$listing") || return 0
+  [[ -n "$ids" ]] || return 0
+  echo "ralph: beads skipped because every model failed on them: $ids"
+  echo "ralph: to retry one: bd update <id> --remove-label $FAILED_LABEL"
+}
+
 # Beads already tried in this run (claim refused, blocker signalled, or every
 # model failed), as a JSON array. They can still be listed by `bd ready`, so they
 # are excluded explicitly: otherwise the first one would be picked forever.
 TRIED='[]'
+
+# Snapshot of the working tree before the attempts on the current bead. Empty when there
+# is none, or once the files changed since then are recorded on the bead.
+tree_before=""
 
 # Set when a given-up bead left edits in the working tree. The run then stops, so
 # the next bead never starts on top of them.
@@ -615,6 +787,20 @@ leftover_id=""
 # Consecutive non-zero claude exits, across models and beads, whatever their duration.
 # Reset only by a clean exit (status 0).
 fast_fails=0
+# First bead of the current row of failures, empty when there is none. A failure on
+# another bead points at the environment rather than at one bad bead.
+first_failed_id=""
+
+# Exit 1 when the run ends while the failure count is reached: with only one bead
+# failing, nothing has stopped the run, but it must not look successful.
+exit_at_end() {
+  if [[ -n "$PENDING_FAILED" ]]; then
+    echo "ralph: not labelled $FAILED_LABEL, as the last failure may come from the environment:$PENDING_FAILED" >&2
+  fi
+  (( fast_fails < MAX_FAST_FAILS )) && exit 0
+  echo "ralph: the last $fast_fails attempts failed (see the logs in $LOG_DIR)." >&2
+  exit 1
+}
 
 for ((i = 1; i <= MAX_ITER; i++)); do
   # The stop file is not removed here: every worker sharing it must see it.
@@ -630,36 +816,52 @@ for ((i = 1; i <= MAX_ITER; i++)); do
   # the label. --unassigned leaves
   # out open beads that still have an assignee: --claim would refuse them.
   ready=$(bd ready --unassigned --limit 0 --json) || { echo "ralph: bd ready failed" >&2; exit 1; }
-  # One row per candidate: "<id> <parent id or -> <1 if labelled ralph-blocked, else 0>".
+  # `bd ready` also lists a parent with open children, which `bd close` refuses.
+  # The parents come from `bd list`, because `bd ready` does not show claimed or
+  # blocked children. Read in every iteration (after `bd ready`, so a child created
+  # in between is seen), so a parent is picked up once its last child is closed.
+  listing=$(bd list --limit 0 --json) || { echo "ralph: bd list failed" >&2; exit 1; }
+  parents=$(jq -c '[.data[] | select((.status // "") != "closed") | .parent // empty] | unique' <<<"$listing") ||
+    { echo "ralph: could not read the answer of bd list" >&2; exit 1; }
+  # One row per candidate: "<id> <parent id or -> <its ralph-blocked and ralph-failed
+  # labels, comma-separated, or ->".
   # `bd create --parent` copies the parent's labels to the child, so the epic label
-  # only counts for a bead without a parent, and the blocked mark is checked below.
-  rows=$(jq -r --argjson tried "$TRIED" --arg blocked "$BLOCKED_LABEL" '
+  # only counts for a bead without a parent, and those two marks are checked below.
+  # A parent skipped here is not added to TRIED.
+  rows=$(jq -r --argjson tried "$TRIED" --argjson parents "$parents" --arg blocked "$BLOCKED_LABEL" --arg failed "$FAILED_LABEL" '
     .data[]
     | select((.issue_type // "") != "epic")
     | select(.id as $id | $tried | index($id) | not)
+    | select(.id as $id | $parents | index($id) | not)
     | ([.dependencies[]? | select(.type == "parent-child") | .depends_on_id][0] // "") as $parent
     | (.labels // []) as $labels
     | select($parent != "" or ($labels | index("epic") | not))
-    | "\(.id) \(if $parent == "" then "-" else $parent end) \(if ($labels | index($blocked)) then 1 else 0 end)"' <<<"$ready")
+    | ([$labels[] | select(. == $blocked or . == $failed)] | join(",")) as $marks
+    | "\(.id) \(if $parent == "" then "-" else $parent end) \(if $marks == "" then "-" else $marks end)"' <<<"$ready")
   id=""
-  while read -r cand parent blocked; do
+  while read -r cand parent marks; do
     [[ -n "$cand" ]] || continue
-    # A blocked mark on a child is inherited when its parent carries it too: skip
-    # only a child whose own mark is not explained by the parent's.
-    if [[ "$blocked" == 1 ]]; then
+    # A blocked or failed mark on a child is inherited when its parent carries it too:
+    # skip only a child with a mark that is not explained by the parent's.
+    if [[ "$marks" != "-" ]]; then
       [[ "$parent" != "-" ]] || continue
       # An unreadable parent can neither explain the mark nor clear it: stop, claim nothing.
       parent_json=$(bead_json "$parent") ||
         { echo "ralph: could not read the parent $parent of $cand; stopping before any claim." >&2; exit 1; }
-      json_has_label "$parent_json" "$BLOCKED_LABEL" || continue
+      own_mark=0
+      for mark in ${marks//,/ }; do
+        json_has_label "$parent_json" "$mark" || own_mark=1
+      done
+      (( ! own_mark )) || continue
     fi
     id=$cand
     break
   done <<<"$rows"
   if [[ -z "$id" ]]; then
     report_assigned_beads
+    report_failed_beads
     echo "ralph: no untried ready beads left after $((i - 1)) iterations."
-    exit 0
+    exit_at_end
   fi
 
   TRIED=$(jq -c --arg id "$id" '. + [$id]' <<<"$TRIED")
@@ -684,7 +886,9 @@ for ((i = 1; i <= MAX_ITER; i++)); do
   tree_before=$(tree_snapshot) || { tree_before=""; echo "ralph: cannot snapshot the working tree; leftover edits of $id will not be detected." >&2; }
   first=$(start_model_index "$id") || stop_on_unreadable_bead "$id" "the labels"
   unreadable_id=""
-  for ((a = first; a < ${#MODEL_LIST[@]}; a++)); do
+  # Set when the last model has been tried and the bead could still be worked on.
+  exhausted=0
+  for ((a = first;a < ${#MODEL_LIST[@]}; a++)); do
     model=${MODEL_LIST[a]}
     attempt=$((a - first + 1))
     if (( attempt > 1 )); then
@@ -699,14 +903,16 @@ for ((i = 1; i <= MAX_ITER; i++)); do
     attempt_start=$SECONDS
     run_claude "$id" "$model" "$attempt" || rc=$?
     attempt_secs=$((SECONDS - attempt_start))
-    attempt_log="$LOG_DIR/$id.$model.log"
     if (( rc != 0 )); then
-      echo "ralph: claude exited non-zero on $id with $model (log: $attempt_log)" >&2
+      echo "ralph: claude exited non-zero on $id with $model (log: $ATTEMPT_LOG)" >&2
     fi
     if (( rc != 0 )); then
       fast_fails=$((fast_fails + 1))
+      first_failed_id=${first_failed_id:-$id}
     else
       fast_fails=0
+      first_failed_id=""
+      mark_pending_failed_beads
     fi
 
     # Read the bead once for both checks. When it cannot be read, or has no status,
@@ -730,20 +936,45 @@ for ((i = 1; i <= MAX_ITER; i++)); do
       echo "ralph: $id blocked by $model (label $BLOCKED_LABEL, see its comments); not escalating."
       break
     fi
-    # Repeated failed attempts point at the environment (login, quota, network,
-    # model name, CLAUDE_ARGS), not at the bead: stop the run instead of trying
-    # the rest of the backlog.
-    if (( fast_fails >= MAX_FAST_FAILS )); then
+    # A blocker added during the attempt, or the status blocked or deferred: no model
+    # can finish the bead now. It is released below and stays in TRIED, so a later run
+    # picks it up once it is ready again.
+    blocked_rc=0
+    reason=$(blocked_reason "$state") || blocked_rc=$?
+    if (( blocked_rc == 0 )); then
+      echo "ralph: $id can no longer be worked on after $model ($reason); not escalating."
+      break
+    fi
+    if (( blocked_rc == 2 )); then
+      unreadable_id=$id
+      break
+    fi
+    # Repeated failed attempts on different beads point at the environment (login,
+    # quota, network, model name, CLAUDE_ARGS), not at a bead: stop the run instead
+    # of trying the rest of the backlog. A second bead that used up its models stops
+    # it too, so beads with a single model never cost more than two.
+    if [[ -n "$first_failed_id" && "$first_failed_id" != "$id" ]] &&
+       (( fast_fails >= MAX_FAST_FAILS || a == ${#MODEL_LIST[@]} - 1 )); then
       echo "ralph: $fast_fails failed attempts in a row (last: $id with $model, ${attempt_secs}s, rc=$rc); stopping." >&2
-      echo "ralph: log of the failed attempt: $attempt_log" >&2
+      echo "ralph: log of the failed attempt: $ATTEMPT_LOG" >&2
       echo "ralph: last lines of that log:" >&2
-      tail -n 20 "$attempt_log" >&2 2>/dev/null || true
+      tail -n 20 "$ATTEMPT_LOG" >&2 2>/dev/null || true
       abort=1
       break
     fi
     # Any other give-up (plain unclaim, crash, still in progress) escalates to the next model.
     echo "ralph: $id not closed after attempt with $model."
+    if (( a == ${#MODEL_LIST[@]} - 1 )); then exhausted=1; fi
   done
+
+  # 124 is the attempt time limit: an hour of work is no quick environment failure.
+  if (( exhausted )); then
+    if (( rc == 0 || rc == 124 )); then
+      mark_failed_bead "$id"
+    else
+      PENDING_FAILED+=" $id"
+    fi
+  fi
 
   # A closed bead gives up its assignee, so a later reopen makes it ready again.
   if (( closed )); then
@@ -755,27 +986,30 @@ for ((i = 1; i <= MAX_ITER; i++)); do
   # other bead it claimed, so no unclosed bead stays assigned to this worker.
   release_ok=0
   release_own_beads && release_ok=1
-  # A bead given up with edits left in the working tree: keep them as a patch and
-  # stop the run after reporting, so no later bead starts on them.
-  if (( ! closed )) && [[ -n "$tree_before" ]]; then
-    tree_after=$(tree_snapshot) || tree_after=""
-    if [[ -z "$tree_after" ]]; then
-      echo "ralph: cannot snapshot the working tree after $id; leftover edits not checked." >&2
-    else
-      set_diff_paths
-      if ! git -C "$REPO_ROOT" diff-tree -r --quiet "$tree_before" "$tree_after" -- "${DIFF_PATHS[@]}"; then
-        save_unfinished_patch "$id" "$tree_before" "$tree_after"
+  # Record on the bead the files changed for it. If it is given up with such edits,
+  # keep them as a patch and stop the run after reporting, so no later bead starts on them.
+  if [[ -n "$tree_before" ]]; then
+    if changes_since "$tree_before"; then
+      if (( ! closed )) && [[ -n "$CHANGED_FILES" ]]; then
+        save_unfinished_patch "$id" "$tree_before" "$TREE_AFTER"
         leftover_id=$id
       fi
+      record_changed_files "$id" "$CHANGED_FILES"
+    else
+      echo "ralph: cannot compare the working tree after $id; changed files not recorded, leftover edits not checked." >&2
     fi
+    tree_before=""
   fi
   CURRENT_ID=""
 
-  # Report the outcome of this bead: its final status and latest comment.
+  # Report the outcome of this bead: its final status and latest comment (the list of
+  # changed files written above is skipped, to show what the agent said).
   result=$(bd show "$id" --json --include-comments 2>/dev/null)
   final_status=$(jq -r '.data[0].status // "unknown"' <<<"$result")
   final_assignee=$(jq -r '.data[0].assignee // "none"' <<<"$result")
-  last_comment=$(jq -r '(.data[0].comments // []) | last | (.text // .body // .content // empty)' <<<"$result")
+  last_comment=$(jq -r --arg title "$CHANGED_FILES_TITLE" '[(.data[0].comments // [])[]
+    | (.text // .body // .content // empty)
+    | select(startswith($title) | not)] | last // empty' <<<"$result")
   echo "== result $id: status=$final_status assignee=$final_assignee"
   if [[ -n "$last_comment" ]]; then
     echo "   last comment: $last_comment"
@@ -800,9 +1034,9 @@ for ((i = 1; i <= MAX_ITER; i++)); do
   fi
   if (( abort )); then
     if (( release_ok )); then
-      echo "ralph: aborted after $MAX_FAST_FAILS failed attempts in a row; no bead left claimed by this run." >&2
+      echo "ralph: aborted after $fast_fails failed attempts in a row; no bead left claimed by this run." >&2
     else
-      echo "ralph: aborted after $MAX_FAST_FAILS failed attempts in a row; some beads may still be claimed by $ASSIGNEE (see the release errors above)." >&2
+      echo "ralph: aborted after $fast_fails failed attempts in a row; some beads may still be claimed by $ASSIGNEE (see the release errors above)." >&2
     fi
     exit 1
   fi
@@ -813,3 +1047,4 @@ for ((i = 1; i <= MAX_ITER; i++)); do
 done
 
 echo "ralph: reached MAX_ITER=$MAX_ITER."
+exit_at_end
