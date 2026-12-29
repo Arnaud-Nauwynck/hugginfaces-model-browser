@@ -18,7 +18,7 @@ The committed hook commands differ from the ones `bd setup` generates, because t
 - Claude Code runs a hook found in several settings files only once, and only when the command text is identical. If your user-level `~/.claude/settings.json` has a `bd prime --hook-json` SessionStart hook, replace its command with the one from `.claude/settings.json`, otherwise the beads context is loaded twice in this repository:
 
   ```json
-  "command": "command -v bd >/dev/null 2>&1 || exit 0; r=$(git rev-parse --show-toplevel 2>/dev/null) && [ -d \"$r/.beads/embeddeddolt\" ] || exit 0; bd prime --hook-json"
+  "command": "command -v bd >/dev/null 2>&1 || exit 0; r=$(git rev-parse --show-toplevel 2>/dev/null) && { [ -d \"$r/.beads/embeddeddolt\" ] || { c=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -d \"$(dirname \"$c\")/.beads/embeddeddolt\" ]; }; } || exit 0; bd prime --hook-json"
   ```
 
 - Do not run `bd setup` again in this repository. `bd setup codex --check` and `bd setup cursor --check` report the guarded hooks as missing, and running the setup adds a second, unguarded copy of each hook.

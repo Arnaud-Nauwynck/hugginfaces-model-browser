@@ -4,7 +4,7 @@
       {
         "hooks": [
           {
-            "command": "command -v bd >/dev/null 2>&1 || exit 0; r=$(git rev-parse --show-toplevel 2>/dev/null) && [ -d \"$r/.beads/embeddeddolt\" ] || exit 0; bd prime --hook-json",
+            "command": "command -v bd >/dev/null 2>&1 || exit 0; r=$(git rev-parse --show-toplevel 2>/dev/null) && { [ -d \"$r/.beads/embeddeddolt\" ] || { c=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -d \"$(dirname \"$c\")/.beads/embeddeddolt\" ]; }; } || exit 0; bd prime --hook-json",
             "type": "command"
           }
         ],
