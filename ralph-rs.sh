@@ -41,7 +41,8 @@
 # before the next attempt or bead starts.
 # If the script itself gets SIGINT, SIGTERM, SIGHUP or SIGPIPE (its output reader is gone),
 # it stops the running claude, every process started by the claudes of this run (daemons
-# included), and unclaims the current bead with reason "process stopped".
+# included), and unclaims the current bead with reason "process stopped". While claude runs,
+# this is checked every POLL_SECS, so a killed reader is noticed within that delay.
 #
 # Usage (from the repo root):
 #   bash ralph-rs.sh
@@ -666,6 +667,26 @@ trap 'on_signal HUP' HUP
 # so the bead is released and the agent stopped even when nobody can read the log.
 trap 'on_signal PIPE' PIPE
 
+# Succeed when the output of this script is a pipe that no process reads any more (for
+# example tee was killed). Nothing is written while claude runs, so the next echo would not
+# show it: the poll loop of run_claude checks this instead. Readers are looked up in /proc
+# (fds of this script itself are skipped). Fds that cannot be inspected, such as those of
+# processes owned by other users, are not seen, so they never count as a reader here.
+output_reader_gone() {
+  local target fd flags
+  target=$(readlink "/proc/$$/fd/1" 2>/dev/null) || return 1
+  [[ "$target" == pipe:* ]] || return 1
+  for fd in /proc/[0-9]*/fd/*; do
+    [[ "$fd" == /proc/$$/fd/* ]] && continue
+    [[ "$(readlink "$fd" 2>/dev/null)" == "$target" ]] || continue
+    flags=$(awk '/^flags:/ { print $2; exit }' "${fd%/fd/*}/fdinfo/${fd##*/}" 2>/dev/null) || continue
+    [[ -n "$flags" ]] || continue
+    # The access mode is the low two bits of the flags: 0 is read-only, 2 is read-write.
+    if (( (8#$flags & 3) != 1 )); then return 1; fi
+  done
+  return 0
+}
+
 # Run one claude attempt on $id with $model. Attempt 1 gets the normal prompt;
 # later attempts are told that an earlier attempt failed. claude runs in the
 # background and is waited on, so a signal reaches the trap while it runs. Processes
@@ -712,6 +733,9 @@ run_claude() {
       stop_reason="attempt time limit ${MAX_ATTEMPT_SECS}s reached"
       break
     fi
+    # Our output reader is gone (e.g. tee was killed): stop as on a SIGPIPE, now and not
+    # at the end of the attempt.
+    if output_reader_gone; then on_signal PIPE; fi
     sleep "$POLL_SECS" &
     wait $!
   done
