@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "hugginfaces_model_browser",
+  "project_id": "904fa126-b980-4946-a46e-ac88c0d13ad4"
+}
